@@ -4,7 +4,7 @@ name: Brotbackkurs-Monitor
 # verzoegern - das ist fuer diesen Zweck unkritisch.
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch: {}   # manuelles Ausloesen ueber den Actions-Tab
 
 # Der Workflow committet die aktualisierte state.json zurueck ins Repo.
