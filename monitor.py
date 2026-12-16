@@ -25,7 +25,15 @@ import urllib.error
 from datetime import datetime, timezone
 
 # Staedte: Slug (triviar) -> Anzeigename
-CITIES = [("duesseldorf", "Düsseldorf"), ("bonn", "Bonn"), ("koeln", "Köln")]
+CITIES = [
+    ("duesseldorf", "Düsseldorf"),
+    ("bonn", "Bonn"),
+    ("koeln", "Köln"),
+    ("linz", "Linz"),
+    ("koblenz", "Koblenz"),
+    ("wuppertal", "Wuppertal"),
+]
+CITY_NAMES = [label for _, label in CITIES]
 CITY_URL = "https://triviar.de/c/backkurse/lokale-kurse/{slug}"
 COURSE_URL = "https://triviar.de/course/{id}"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) brotbackkurs-monitor/2.0"
@@ -148,8 +156,8 @@ def build_message(courses, prev_seen):
     pairs = set()
     n_neu = 0
     if not courses:
-        return ("Aktuell keine buchbaren Brotbackkurs-Termine in "
-                "Düsseldorf, Bonn oder Köln.", pairs, 0)
+        return (f"Aktuell keine buchbaren Brotbackkurs-Termine in "
+                f"{', '.join(CITY_NAMES)}.", pairs, 0)
     lines = []
     for c in courses:
         where = "/".join(c["cities"])
@@ -192,7 +200,7 @@ def main():
     body, pairs, n_neu = build_message(courses, prev_seen)
 
     ndates = sum(len(c["dates"]) for c in courses)
-    title = "Brotbackkurse Düsseldorf/Bonn/Köln"
+    title = "Brotbackkurse " + "/".join(CITY_NAMES)
     if n_neu:
         title += f" – {n_neu} neu"
     tags = "bread,new" if n_neu else "bread"
