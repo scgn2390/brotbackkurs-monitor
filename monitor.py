@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Triviar Brotbackkurs-Monitor.
+Triviar Brotbackkurs-Monitor - Digest fuer Duesseldorf, Bonn, Koeln.
 
-Durchsucht triviar.de nach allen Brotbackkursen und deren kommenden Terminen.
-Vergleicht mit dem zuletzt gespeicherten Zustand (state.json) und sendet bei
-NEUEN Kursen oder NEUEN Terminen eine Push-Nachricht via ntfy.
+Bei JEDEM Lauf wird EINE ntfy-Nachricht gesendet, die alle aktuell buchbaren
+Brotbackkurs-Termine in diesen drei Staedten auflistet. Termine, die seit dem
+letzten Lauf neu dazugekommen sind, werden mit "(neu)" markiert - beim naechsten
+Lauf gelten sie dann nicht mehr als neu.
 
-Nur Python-Standardbibliothek -> laeuft ohne Abhaengigkeiten (auch in GitHub Actions).
+Der bundesweite Platzhalter-Kurs (inaktiv, nur Interessens-Anfrage, Dummy-Datum)
+wird ausgefiltert. Nur Python-Standardbibliothek.
 
-Konfiguration ueber Umgebungsvariablen:
-  NTFY_URL    Voll-URL des ntfy-Topics, z.B. https://ntfy.sh/mein-geheimes-topic
-              (Pflicht, sonst wird nur geloggt und nicht gepusht)
-  NTFY_TOKEN  Optional: Bearer-Token fuer geschuetzte ntfy-Topics
+Umgebungsvariablen:
+  NTFY_URL    Voll-URL des ntfy-Topics, z.B. https://ntfy.sh/mein-topic (Pflicht)
+  NTFY_TOKEN  Optional: Bearer-Token fuer geschuetzte Topics
   STATE_FILE  Pfad zur State-Datei (Default: state.json neben diesem Skript)
 """
 
@@ -23,11 +24,12 @@ import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 
-LISTING_URL = "https://triviar.de/c/backkurse/kurse"
+# Staedte: Slug (triviar) -> Anzeigename
+CITIES = [("duesseldorf", "Düsseldorf"), ("bonn", "Bonn"), ("koeln", "Köln")]
+CITY_URL = "https://triviar.de/c/backkurse/lokale-kurse/{slug}"
 COURSE_URL = "https://triviar.de/course/{id}"
-UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) brotbackkurs-monitor/1.0"
-MAX_PAGES = 20
-NAME_FILTER = "brotback"  # case-insensitive substring des Kurstitels
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) brotbackkurs-monitor/2.0"
+NAME_FILTER = "brotback"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(HERE, "state.json")
@@ -45,172 +47,159 @@ def http_get(url, tries=3):
     raise RuntimeError(f"GET fehlgeschlagen fuer {url}: {last}")
 
 
-def discover_courses():
-    """Alle Brotbackkurse (id -> name) aus dem Backkurse-Listing holen."""
+def discover_city_courses():
+    """course_id -> set von Stadt-Anzeigenamen, auf deren Seite der Kurs auftaucht."""
     found = {}
-    for page in range(1, MAX_PAGES + 1):
-        url = LISTING_URL if page == 1 else f"{LISTING_URL}?page={page}"
-        html = http_get(url)
-        pairs = re.findall(
+    for slug, label in CITIES:
+        html = http_get(CITY_URL.format(slug=slug))
+        for cid, name in re.findall(
             r'"url":"https://triviar\.de/course/(\d+)","name":"([^"]*)"', html
-        )
-        if not pairs:
-            break
-        for cid, name in pairs:
-            name = name.encode().decode("unicode_escape")
+        ):
+            try:
+                name = name.encode().decode("unicode_escape")
+            except Exception:  # noqa: BLE001
+                pass
             if NAME_FILTER in name.lower():
-                found[cid] = name
+                found.setdefault(cid, set()).add(label)
     return found
 
 
+def course_field(html, cid, field):
+    m = re.search(r'"id":%s,.*?"%s":("?[^",}\]]*"?)' % (re.escape(cid), field), html)
+    return m.group(1).strip('"') if m else None
+
+
+def course_title(html, cid, fallback):
+    t = course_field(html, cid, "title")
+    if t:
+        try:
+            return t.encode().decode("unicode_escape")
+        except Exception:  # noqa: BLE001
+            return t
+    return fallback
+
+
 def parse_future_dates(html, cid, now_utc):
-    """Kommende, nicht stornierte Termine eines Kurses als sortierte Liste."""
     dates = set()
     for obj in re.findall(r'\{[^{}]*?"course_id":%s[^{}]*?\}' % re.escape(cid), html):
         m = re.search(r'"date":"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8})"', obj)
         if not m:
             continue
-        if '"cancelled_at":null' not in obj:
-            continue
-        if '"deleted_at":null' not in obj:
+        if '"cancelled_at":null' not in obj or '"deleted_at":null' not in obj:
             continue
         try:
             dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
         except ValueError:
             continue
-        # naive lokale Zeit -> grob gegen "jetzt" vergleichen (Tagesgenauigkeit reicht)
         if dt.replace(tzinfo=timezone.utc) > now_utc:
             dates.add(m.group(1))
     return sorted(dates)
 
 
-def course_title(html, cid):
-    m = re.search(r'"id":%s,.*?"title":"([^"]*)"' % re.escape(cid), html)
-    if m:
-        try:
-            return m.group(1).encode().decode("unicode_escape")
-        except Exception:  # noqa: BLE001
-            return m.group(1)
-    return None
-
-
-def build_state():
+def collect():
+    """Liste echter, buchbarer Brotbackkurse in den Staedten mit ihren Terminen."""
     now_utc = datetime.now(timezone.utc)
-    courses = discover_courses()
-    state = {"generated_at": now_utc.isoformat(), "courses": {}}
-    for cid, name in sorted(courses.items()):
+    city_courses = discover_city_courses()
+    out = []
+    for cid, labels in sorted(city_courses.items()):
         html = http_get(COURSE_URL.format(id=cid))
-        title = course_title(html, cid) or name
+        # Platzhalter/inaktive Kurse ausfiltern (z.B. bundesweiter Interessens-Kurs)
+        if course_field(html, cid, "active") == "0":
+            continue
         dates = parse_future_dates(html, cid, now_utc)
-        state["courses"][cid] = {
-            "name": title,
+        if not dates:
+            continue
+        out.append({
+            "cid": cid,
+            "title": course_title(html, cid, "Brotbackkurs"),
             "url": COURSE_URL.format(id=cid),
+            "cities": sorted(labels),
             "dates": dates,
-        }
-    return state
+        })
+    return out
 
 
-def load_state():
+def load_seen():
     if not os.path.exists(STATE_FILE):
-        return None
+        return set()
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        return set(data.get("seen", []))
     except Exception:  # noqa: BLE001
-        return None
+        return set()
 
 
-def save_state(state):
+def save_seen(pairs):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+        json.dump({"generated_at": datetime.now(timezone.utc).isoformat(),
+                   "seen": sorted(pairs)}, f, ensure_ascii=False, indent=2)
 
 
-def fmt_date(s):
+def fmt(s):
     try:
         return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").strftime("%d.%m.%Y %H:%M")
     except ValueError:
         return s
 
 
-def diff_states(old, new):
-    """Liste von (titel, text, url)-Events fuer neue Kurse / neue Termine."""
-    events = []
-    old_courses = (old or {}).get("courses", {})
-    for cid, cur in new["courses"].items():
-        prev = old_courses.get(cid)
-        if prev is None:
-            when = ", ".join(fmt_date(d) for d in cur["dates"][:3]) or "noch keine Termine"
-            events.append((
-                f"Neuer Brotbackkurs: {cur['name']}",
-                f"{len(cur['dates'])} kommende Termine. Naechste: {when}",
-                cur["url"],
-            ))
-            continue
-        new_dates = [d for d in cur["dates"] if d not in set(prev.get("dates", []))]
-        if new_dates:
-            shown = ", ".join(fmt_date(d) for d in new_dates[:4])
-            more = "" if len(new_dates) <= 4 else f" (+{len(new_dates) - 4} weitere)"
-            events.append((
-                f"Neuer Termin: {cur['name']}",
-                f"{len(new_dates)} neue(r) Termin(e): {shown}{more}",
-                cur["url"],
-            ))
-    return events
+def build_message(courses, prev_seen):
+    """(body, current_pairs, n_neu)."""
+    pairs = set()
+    n_neu = 0
+    if not courses:
+        return ("Aktuell keine buchbaren Brotbackkurs-Termine in "
+                "Düsseldorf, Bonn oder Köln.", pairs, 0)
+    lines = []
+    for c in courses:
+        where = "/".join(c["cities"])
+        lines.append(f"🍞 {c['title']} [{where}]")
+        for d in c["dates"]:
+            key = f"{c['cid']}|{d}"
+            pairs.add(key)
+            neu = " (neu)" if key not in prev_seen else ""
+            if neu:
+                n_neu += 1
+            lines.append(f"   • {fmt(d)}{neu}")
+        lines.append("")
+    return ("\n".join(lines).strip(), pairs, n_neu)
 
 
-def ntfy_send(title, message, url, click=None, tags="bread"):
-    ntfy_url = os.environ.get("NTFY_URL", "").strip()
-    if not ntfy_url:
-        print(f"[kein NTFY_URL] {title} | {message} | {click}")
+def ntfy_send(title, message, tags="bread"):
+    url = os.environ.get("NTFY_URL", "").strip()
+    if not url:
+        print(f"[kein NTFY_URL]\nTITEL: {title}\n{message}")
         return
-    headers = {
-        "User-Agent": UA,
-        "Title": title.encode("utf-8"),
-        "Tags": tags,
-        "Priority": "default",
-    }
-    if click:
-        headers["Click"] = click
+    headers = {"User-Agent": UA, "Title": title.encode("utf-8"),
+               "Tags": tags, "Priority": "default"}
     token = os.environ.get("NTFY_TOKEN", "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(ntfy_url, data=message.encode("utf-8"), headers=headers)
+    req = urllib.request.Request(url, data=message.encode("utf-8"), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             r.read()
         print(f"[gepusht] {title}")
     except urllib.error.HTTPError as e:
-        print(f"[ntfy-Fehler {e.code}] {title}: {e.read().decode('utf-8','replace')}")
+        print(f"[ntfy {e.code}] {e.read().decode('utf-8','replace')}")
     except Exception as e:  # noqa: BLE001
-        print(f"[ntfy-Fehler] {title}: {e}")
+        print(f"[ntfy-Fehler] {e}")
 
 
 def main():
-    old = load_state()
-    new = build_state()
+    prev_seen = load_seen()
+    courses = collect()
+    body, pairs, n_neu = build_message(courses, prev_seen)
 
-    n_courses = len(new["courses"])
-    n_dates = sum(len(c["dates"]) for c in new["courses"].values())
+    ndates = sum(len(c["dates"]) for c in courses)
+    title = "Brotbackkurse Düsseldorf/Bonn/Köln"
+    if n_neu:
+        title += f" – {n_neu} neu"
+    tags = "bread,new" if n_neu else "bread"
 
-    if old is None:
-        # Erstlauf: Basis speichern, kurze Bestaetigung senden, keine Einzel-Events.
-        save_state(new)
-        ntfy_send(
-            "Brotbackkurs-Monitor aktiv",
-            f"Beobachte {n_courses} Brotbackkurse mit {n_dates} kommenden Terminen. "
-            f"Melde mich bei neuen Kursen oder Terminen.",
-            None,
-            tags="bread,white_check_mark",
-        )
-        print(f"Erstlauf: {n_courses} Kurse, {n_dates} Termine gespeichert.")
-        return 0
-
-    events = diff_states(old, new)
-    for title, message, url in events:
-        ntfy_send(title, message, url, click=url)
-
-    save_state(new)
-    print(f"Lauf ok: {n_courses} Kurse, {n_dates} Termine, {len(events)} Push(es).")
+    ntfy_send(title, body, tags=tags)
+    save_seen(pairs)
+    print(f"Lauf ok: {len(courses)} Kurse, {ndates} Termine, {n_neu} neu.")
     return 0
 
 
