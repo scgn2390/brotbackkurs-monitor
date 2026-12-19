@@ -1,11 +1,10 @@
 name: Brotbackkurs-Monitor
 
-# Alle 30 Minuten pruefen (UTC). GitHub kann geplante Laeufe bei Last etwas
-# verzoegern - das ist fuer diesen Zweck unkritisch.
+# Getriggert extern via cron-job.org (per workflow_dispatch), da GitHubs
+# eigener schedule-Cron fuer dieses Repo nie zuverlaessig feuerte.
+# Taktung wird in cron-job.org eingestellt, nicht hier.
 on:
-  schedule:
-    - cron: "7,37 * * * *"
-  workflow_dispatch: {}   # manuelles Ausloesen ueber den Actions-Tab
+  workflow_dispatch: {}   # Ausloesen via cron-job.org (GitHub-API) oder Actions-Tab
 
 # Der Workflow committet die aktualisierte state.json zurueck ins Repo.
 permissions:
